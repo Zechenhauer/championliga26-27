@@ -348,42 +348,105 @@
         let globalTopScorers = [];
         let globalTopAssists = [];
         let globalYellowCards = [];
-        let previousScores = JSON.parse(localStorage.getItem('cl_previous_scores') || '{}');
-        let smartPollingInterval = null;
-        let isLivePollingEnabled = true;
 
-        let playerPhotoCache = JSON.parse(localStorage.getItem('cl_player_photo_cache') || '{}');
+        function safeGetStorage(key, fallback) {
+            try {
+                const val = localStorage.getItem(key);
+                return val !== null ? JSON.parse(val) : fallback;
+            } catch(e) {
+                return fallback;
+            }
+        }
+
+        function safeSetStorage(key, value) {
+            try {
+                localStorage.setItem(key, JSON.stringify(value));
+            } catch(e) {
+                try {
+                    localStorage.removeItem('cl_fixture_details_cache');
+                    localStorage.removeItem('cl_player_photo_cache');
+                    localStorage.setItem(key, JSON.stringify(value));
+                } catch(e2) {}
+            }
+        }
+
+        let previousScores = safeGetStorage('cl_previous_scores', {});
+        let smartPollingInterval = null;
+        let isLivePollingEnabled = safeGetStorage('cl_live_polling_enabled', true);
+        if (typeof isLivePollingEnabled !== 'boolean') {
+            isLivePollingEnabled = true;
+            safeSetStorage('cl_live_polling_enabled', true);
+        }
+
+        let fixtureDetailsCache = safeGetStorage('cl_fixture_details_cache', {});
+        let playerPhotoCache = safeGetStorage('cl_player_photo_cache', {});
+        const photoQueue = [];
+        const queuedPhotoIds = new Set();
+        const missingPlayerPhotoIds = new Set();
+        let isProcessingPhotoQueue = false;
 
         function cachePlayerPhoto(playerId, photoUrl) {
             if (playerId && photoUrl && !playerPhotoCache[playerId]) {
                 playerPhotoCache[playerId] = photoUrl;
-                localStorage.setItem('cl_player_photo_cache', JSON.stringify(playerPhotoCache));
+                missingPlayerPhotoIds.delete(String(playerId));
+                safeSetStorage('cl_player_photo_cache', playerPhotoCache);
             }
         }
 
-        async function fetchAndCachePlayerPhoto(playerId) {
-            if (!playerId || playerPhotoCache[playerId]) return;
-            try {
-                const res = await fetch(`https://v3.football.api-sports.io/players?id=${playerId}&season=${season}`, { headers: { "x-apisports-key": apiKey } });
-                const data = await res.json();
-                if (data.response && data.response.length > 0) {
-                    const p = data.response[0].player;
+        function enqueuePlayerPhoto(playerId) {
+            const idKey = String(playerId || '');
+            if (!idKey || playerPhotoCache[idKey] || missingPlayerPhotoIds.has(idKey) || queuedPhotoIds.has(idKey)) {
+                return;
+            }
+            queuedPhotoIds.add(idKey);
+            photoQueue.push(idKey);
+            if (!isProcessingPhotoQueue) {
+                processPhotoQueue();
+            }
+        }
+
+        async function processPhotoQueue() {
+            if (isProcessingPhotoQueue) return;
+            isProcessingPhotoQueue = true;
+
+            while (photoQueue.length > 0) {
+                const playerId = photoQueue.shift();
+                queuedPhotoIds.delete(playerId);
+
+                if (playerPhotoCache[playerId] || missingPlayerPhotoIds.has(playerId)) {
+                    continue;
+                }
+
+                try {
+                    const res = await fetch(`https://v3.football.api-sports.io/players?id=${playerId}&season=${season}`, { headers: { "x-apisports-key": apiKey } });
+                    const data = await res.json();
+                    const p = data.response?.[0]?.player;
                     if (p && p.photo) {
                         cachePlayerPhoto(playerId, p.photo);
                         document.querySelectorAll(`.player-img-${playerId}`).forEach(img => {
                             img.src = p.photo;
                             img.style.display = 'inline-block';
                         });
+                    } else {
+                        missingPlayerPhotoIds.add(playerId);
                     }
+                } catch (e) {
+                    missingPlayerPhotoIds.add(playerId);
                 }
-            } catch (e) {}
+
+                if (photoQueue.length > 0) {
+                    await new Promise(resolve => setTimeout(resolve, 180));
+                }
+            }
+
+            isProcessingPhotoQueue = false;
         }
 
         function getPlayerPhotoHtml(playerId, size = '20px') {
             if (!playerId) return '';
             let photoUrl = playerPhotoCache[playerId] || '';
             if (!photoUrl) {
-                fetchAndCachePlayerPhoto(playerId);
+                enqueuePlayerPhoto(playerId);
             }
             return `<img src="${photoUrl}" class="player-img-${playerId}" style="width:${size}; height:${size}; border-radius:50%; object-fit:cover; vertical-align:middle; margin-right:5px; ${!photoUrl ? 'display:none;' : ''}">`;
         }
@@ -398,6 +461,7 @@
 
         function toggleLivePolling() {
             isLivePollingEnabled = !isLivePollingEnabled;
+            safeSetStorage('cl_live_polling_enabled', isLivePollingEnabled);
             const btn = document.getElementById("pollingToggleBtn");
             const icon = document.getElementById("pollingIcon");
             const stateText = document.getElementById("pollingStateText");
@@ -651,7 +715,7 @@
 
             if (!isLivePollingEnabled) return;
 
-            const pollingIntervalTime = hasLiveGames ? 30000 : 120000;
+            const pollingIntervalTime = hasLiveGames ? 30000 : 300000;
 
             smartPollingInterval = setInterval(() => {
                 if (currentMatchday && isLivePollingEnabled) {
@@ -906,68 +970,113 @@
         function closeModal(modalId) { document.getElementById(modalId).style.display = "none"; }
 
         async function loadRounds() {
+            const select = document.getElementById("matchdaySelect");
             try {
                 const res = await fetch(`https://v3.football.api-sports.io/fixtures/rounds?league=${leagueId}&season=${season}`, { headers: { "x-apisports-key": apiKey } });
                 const data = await res.json();
-                const select = document.getElementById("matchdaySelect");
                 select.innerHTML = "";
-                if(data.response) {
+                if (Array.isArray(data.response) && data.response.length > 0) {
                     data.response.forEach(round => {
                         const opt = document.createElement("option");
                         opt.value = round;
                         opt.textContent = round.replace("Regular Season - ", "Spieltag ");
                         select.appendChild(opt);
                     });
-                    getCurrentRound();
                 }
-            } catch (e) {}
+            } catch (e) {
+                console.error("Fehler beim Laden der Spieltage:", e);
+            }
+            await getCurrentRound();
         }
 
         async function getCurrentRound() {
+            const select = document.getElementById("matchdaySelect");
+            let targetRound = "";
             try {
                 const res = await fetch(`https://v3.football.api-sports.io/fixtures/rounds?league=${leagueId}&season=${season}&current=true`, { headers: { "x-apisports-key": apiKey } });
                 const data = await res.json();
-                const select = document.getElementById("matchdaySelect");
-                if(data.response && data.response.length > 0) {
-                    currentMatchday = data.response[0];
-                    select.value = currentMatchday;
-                } else if(select.options.length > 0) { currentMatchday = select.options[0].value; }
-                loadMatchday(currentMatchday);
-            } catch(e) {
-                const select = document.getElementById("matchdaySelect");
-                if(select.options.length > 0) { currentMatchday = select.options[0].value; loadMatchday(currentMatchday); }
+                if (Array.isArray(data.response) && data.response.length > 0) {
+                    targetRound = data.response[0];
+                    const hasOption = Array.from(select.options).some(o => o.value === targetRound);
+                    if (!hasOption) {
+                        const opt = document.createElement("option");
+                        opt.value = targetRound;
+                        opt.textContent = targetRound.replace("Regular Season - ", "Spieltag ");
+                        select.appendChild(opt);
+                    }
+                    select.value = targetRound;
+                }
+            } catch (e) {
+                console.error("Fehler beim Ermitteln des aktuellen Spieltags:", e);
+            }
+
+            if (!targetRound && select.options.length > 0) {
+                targetRound = select.options[0].value;
+                select.value = targetRound;
+            }
+
+            if (targetRound) {
+                currentMatchday = targetRound;
+                await loadMatchday(currentMatchday);
+            } else {
+                document.getElementById("matchesList").innerHTML = "Keine Spieltage für diese Saison verfügbar.";
             }
         }
 
         async function loadMatchday(round, background = false) {
+            if (!round) return;
             currentMatchday = round;
+            const select = document.getElementById("matchdaySelect");
+            if (select && select.value !== round) {
+                const exists = Array.from(select.options).some(o => o.value === round);
+                if (exists) select.value = round;
+            }
             document.getElementById("matchdayTitle").textContent = round.replace("Regular Season - ", "Spieltag ");
             const container = document.getElementById("matchesList");
             if (!background) container.innerHTML = "Lade Spiele...";
 
             try {
-                const res = await fetch(`https://v3.football.api-sports.io/fixtures?league=${leagueId}&season=${season}&round=${round}`, { headers: { "x-apisports-key": apiKey } });
+                const res = await fetch(`https://v3.football.api-sports.io/fixtures?league=${leagueId}&season=${season}&round=${encodeURIComponent(round)}`, { headers: { "x-apisports-key": apiKey } });
                 const data = await res.json();
                 
                 if(data.response && data.response.length > 0) {
                     container.innerHTML = "";
                     let tickerHtml = "";
                     let hasLiveGames = false;
+                    let cacheUpdated = false;
                     
                     const matchPromises = data.response.map(async m => {
                         const fixtureId = m.fixture.id;
-                        let events = m.events || [];
-                        if (events.length === 0 && ['FT', '1H', '2H', 'ET', 'P', 'HT'].includes(m.fixture.status.short)) {
+                        const statusShort = m.fixture.status.short;
+                        const isFinished = ["FT", "AET", "PEN"].includes(statusShort);
+                        const isActiveOrFinished = ['1H', '2H', 'ET', 'P', 'HT', 'BT', 'FT', 'AET', 'PEN'].includes(statusShort);
+                        let events = Array.isArray(m.events) && m.events.length > 0 ? m.events : [];
+
+                        if (isFinished && fixtureDetailsCache[fixtureId]) {
+                            events = fixtureDetailsCache[fixtureId].events || [];
+                        } else if (events.length === 0 && isActiveOrFinished) {
                             try {
                                 const evRes = await fetch(`https://v3.football.api-sports.io/fixtures?id=${fixtureId}`, { headers: { "x-apisports-key": apiKey } });
                                 const evData = await evRes.json();
-                                if(evData.response) events = evData.response[0].events || [];
+                                if(evData.response && evData.response.length > 0) {
+                                    events = evData.response[0].events || [];
+                                    if (isFinished) {
+                                        fixtureDetailsCache[fixtureId] = { events: events };
+                                        cacheUpdated = true;
+                                    }
+                                }
                             } catch(err) {}
+                        } else if (isFinished && events.length > 0 && !fixtureDetailsCache[fixtureId]) {
+                            fixtureDetailsCache[fixtureId] = { events: events };
+                            cacheUpdated = true;
                         }
                         return { match: m, events: events };
                     });
 
                     const resolvedMatches = await Promise.all(matchPromises);
+                    if (cacheUpdated) {
+                        safeSetStorage('cl_fixture_details_cache', fixtureDetailsCache);
+                    }
 
                     for (const { match: m, events } of resolvedMatches) {
                         const fixtureId = m.fixture.id;
@@ -976,7 +1085,7 @@
                         const goalsHome = m.goals.home ?? 0;
                         const goalsAway = m.goals.away ?? 0;
 
-                        let isLive = ["1H", "2H", "ET", "P", "HT"].includes(m.fixture.status.short);
+                        let isLive = ["1H", "2H", "ET", "P", "HT", "BT"].includes(m.fixture.status.short);
                         if (isLive) {
                             hasLiveGames = true;
                             
@@ -990,7 +1099,7 @@
                                 }
                             }
                             previousScores[prevKey] = { home: goalsHome, away: goalsAway };
-                            localStorage.setItem('cl_previous_scores', JSON.stringify(previousScores));
+                            safeSetStorage('cl_previous_scores', previousScores);
 
                             let activeEvents = events || [];
                             let goalEvents = activeEvents.filter(ev => ev.type === 'Goal');
@@ -1065,7 +1174,7 @@
                                 let playerName = ev.player ? ev.player.name : '';
                                 let photoUrl = playerId ? (playerPhotoCache[playerId] || '') : '';
                                 if (playerId && !photoUrl) {
-                                    fetchAndCachePlayerPhoto(playerId);
+                                    enqueuePlayerPhoto(playerId);
                                 }
 
                                 let isHomeEv = ev.team.id === home.id;
@@ -1121,8 +1230,13 @@
                     document.getElementById('tickerTrack').innerHTML = tickerHtml + tickerHtml;
 
                     manageSmartPolling(hasLiveGames);
+                } else if (!background) {
+                    container.innerHTML = "Keine Spiele für diesen Spieltag gefunden.";
                 }
-            } catch(e) {}
+            } catch(e) {
+                console.error("Fehler beim Laden der Spiele:", e);
+                if (!background) container.innerHTML = "Fehler beim Laden der Spiele.";
+            }
         }
 
         async function openMatchDetails(fixtureId) {
@@ -1187,7 +1301,7 @@
                                 let playerName = ev.player ? ev.player.name : '';
                                 let photoUrl = playerId ? (playerPhotoCache[playerId] || '') : '';
                                 if (playerId && !photoUrl) {
-                                    fetchAndCachePlayerPhoto(playerId);
+                                    enqueuePlayerPhoto(playerId);
                                 }
 
                                 let isHome = ev.team.id === home.id;
